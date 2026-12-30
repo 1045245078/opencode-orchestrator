@@ -1,0 +1,53 @@
+{
+  "aliases": {
+    "opus": "anthropic/claude-opus-4-5",
+    "sonnet": "anthropic/claude-sonnet-4-5",
+    "gpt5": "openai/gpt-5",
+    "gemini-pro": "google/gemini-2.5-pro",
+    "gemini-flash": "google/gemini-2.5-flash",
+    "deepseek": "deepseek/deepseek-chat"
+  },
+  "curatedModels": {
+    "planner": [
+      "anthropic/claude-opus-4-5",
+      "google/gemini-2.5-pro",
+      "openai/gpt-5"
+    ],
+    "reviewer": [
+      "openai/gpt-5",
+      "anthropic/claude-opus-4-5",
+      "google/gemini-2.5-pro"
+    ],
+    "worker": [
+      "anthropic/claude-sonnet-4-5",
+      "google/gemini-2.5-flash",
+      "deepseek/deepseek-chat"
+    ]
+  },
+  "presets": [
+    {
+      "id": "opus-gpt5-sonnet",
+      "label": "Claude Opus + GPT-5 + Sonnet",
+      "shortLabel": "Opus+GPT5+Sonnet",
+      "mode": "orchestrator",
+      "enabled": { "reviewer": true, "worker": true },
+      "roles": {
+        "planner": { "providerID": "anthropic", "id": "claude-opus-4-5", "variant": "high" },
+        "reviewer": { "providerID": "openai", "id": "gpt-5", "variant": "high" },
+        "worker": { "providerID": "anthropic", "id": "claude-sonnet-4-5", "variant": "medium" }
+      }
+    },
+    {
+      "id": "gemini-gpt5-flash",
+      "label": "Gemini Pro + GPT-5 + Gemini Flash",
+      "shortLabel": "Gemini+GPT5+Flash",
+      "mode": "orchestrator",
+      "enabled": { "reviewer": true, "worker": true },
+      "roles": {
+        "planner": { "providerID": "google", "id": "gemini-2.5-pro", "variant": "high" },
+        "reviewer": { "providerID": "openai", "id": "gpt-5", "variant": "high" },
+        "worker": { "providerID": "google", "id": "gemini-2.5-flash", "variant": "high" }
+      }
+    }
+  ]
+}
