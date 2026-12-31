@@ -21,6 +21,7 @@ export interface ParsedCliArgs {
   worker?: string
   reviewerEnabled?: boolean
   workerEnabled?: boolean
+  writeGuard?: boolean
   mode?: OrchMode
   pick: boolean
   status: boolean
@@ -110,6 +111,12 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       case "--no-worker":
         result.workerEnabled = false
         break
+      case "--guard":
+        result.writeGuard = true
+        break
+      case "--no-guard":
+        result.writeGuard = false
+        break
       case "--mode": {
         const val = nextValue()
         if (val !== "orchestrator" && val !== "sync") {
@@ -169,9 +176,11 @@ export function applyCliUpdates(
   if (parsed.workerEnabled !== undefined) enabled.worker = parsed.workerEnabled
 
   const mode: OrchMode = parsed.mode ?? state.mode
+  const writeGuard = parsed.writeGuard ?? state.writeGuard
   return {
     ...state,
     mode,
+    writeGuard,
     enabled,
     roles,
     activePreset: detectMatchingPreset(roles, mode, enabled, presets),
@@ -192,6 +201,8 @@ Options:
   --no-rev, --no-reviewer     Disable Reviewer role (2-role Planner + Worker)
   --work, --worker <spec>     Worker model, or "off" / "on"
   --no-work, --no-worker      Disable Worker role (2-role Planner + Reviewer)
+  --guard                     Enable Direct Edit Guard when Worker is ON
+  --no-guard                  Disable Direct Edit Guard (allow Planner direct edits)
   --mode <orchestrator|sync>  Launch in orchestrator mode or sync-only mode
   --status                    Show current orchestrator lineup and exit
   --list-presets              List available presets and aliases
@@ -222,6 +233,9 @@ function printState(state: OrchState, statePath: string): void {
   )
   console.log(
     `Worker  : [${state.enabled.worker ? "开" : "关"}] ${formatModelRef(state.roles.worker)}`,
+  )
+  console.log(
+    `编辑保护: ${state.enabled.worker ? (state.writeGuard ? "开" : "关") : "自动停用 (Worker已关)"}`,
   )
 }
 
@@ -330,6 +344,7 @@ async function main(): Promise<void> {
       parsed.worker ||
       parsed.reviewerEnabled !== undefined ||
       parsed.workerEnabled !== undefined ||
+      parsed.writeGuard !== undefined ||
       parsed.mode,
   )
   if (hasExplicitChanges) {

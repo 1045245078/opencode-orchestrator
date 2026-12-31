@@ -53,6 +53,7 @@ export function normalizeState(raw: unknown, presets?: readonly OrchPreset[]): O
   const obj = raw as Record<string, unknown>
   const mode: OrchMode = obj.mode === "orchestrator" ? "orchestrator" : "sync"
   const showBar = typeof obj.showBar === "boolean" ? obj.showBar : true
+  const writeGuard = typeof obj.writeGuard === "boolean" ? obj.writeGuard : true
   const enabled = normalizeEnabled(obj.enabled)
   const rawRoles = (obj.roles && typeof obj.roles === "object"
     ? obj.roles
@@ -77,6 +78,7 @@ export function normalizeState(raw: unknown, presets?: readonly OrchPreset[]): O
     version: 1,
     mode,
     showBar,
+    writeGuard,
     activePreset,
     enabled,
     roles,
@@ -87,6 +89,11 @@ export function normalizeState(raw: unknown, presets?: readonly OrchPreset[]): O
 function isOffToken(value: string): boolean {
   const v = value.trim().toLowerCase()
   return v === "off" || v === "false" || v === "0" || v === "none" || v === "disabled"
+}
+
+function isOnToken(value: string): boolean {
+  const v = value.trim().toLowerCase()
+  return v === "on" || v === "true" || v === "1" || v === "enabled"
 }
 
 export function applyEnvOverrides(
@@ -147,9 +154,19 @@ export function applyEnvOverrides(
     mode = env.OPENCODE_ORCH_MODE
   }
 
+  let writeGuard: boolean = typeof next.writeGuard === "boolean" ? next.writeGuard : true
+  if (env.OPENCODE_ORCH_WRITE_GUARD !== undefined) {
+    if (isOffToken(env.OPENCODE_ORCH_WRITE_GUARD)) {
+      writeGuard = false
+    } else if (isOnToken(env.OPENCODE_ORCH_WRITE_GUARD)) {
+      writeGuard = true
+    }
+  }
+
   return {
     ...next,
     mode,
+    writeGuard,
     enabled,
     roles,
     activePreset: detectMatchingPreset(roles, mode, enabled, presets),
@@ -209,6 +226,7 @@ export function stateFromPreset(
       version: 1,
       mode: preset.mode,
       showBar: current?.showBar ?? true,
+      writeGuard: current?.writeGuard ?? true,
       activePreset: preset.id,
       enabled: { ...preset.enabled },
       roles: {

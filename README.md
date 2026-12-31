@@ -34,6 +34,12 @@ Orchestrator                           [opus-gpt5-sonnet]
 ## Features
 
 - **Zero intrusion on ordinary sessions**: normal `opencode` sessions stay on your default `build` agent with **no status bar**. The compact status bar above the composer only appears in sessions currently using `orchestrator` — and disappears immediately when you press `Shift+Tab` to leave it.
+- **Real runtime enforcement (hard guards)**:
+  - **Role-toggle enforcement**: disabling `Reviewer` or `Worker` actually blocks `subagent` dispatches to disabled roles via `execute.before`.
+  - **Direct Edit Guard (`writeGuard`, toggleable with `g` / `--no-guard`)**: when `Worker` is ON and Edit Guard is enabled, blocks direct file edits by Planner (`edit`, `write`, `patch`, `delete`, etc.) while keeping read-only exploration and verification commands open.
+  - **Structured job state machine & auto re-plan**: tracks `execute.before/after`, `experimental.job.updated`, `session.synthetic` (`ORCH_VERDICT: PASS | FAIL | UNKNOWN`), and `experimental.idle` reconciliation. Derives live phases (`Plan` / `Rev⟳N` / `Work⟳N` / `⚠ Re-plan`), latches reviewer `FAIL` and `worker` consecutive failures (`>= 2`), and pushes live updates to the TUI status bar over native RPC events.
+  - **Tool Loop Guard**: warns on the 3rd identical serial tool call + result and blocks read-only infinite loops on the 5th request, automatically resetting on new user prompts, writes, or argument changes.
+  - **Cache-safe context delivery**: injects volatile runtime directives at the tail (never mutating static system prompts), and sends a structured `x-opencode-orch-directive` header for compatible ACP providers.
 - **Per-role ON/OFF toggles**: toggle `Reviewer` or `Worker` independently (`Space` in `/orch` or `--no-rev` / `--no-work` in `oc-orch`):
   - 3-role full loop: `Planner -> Reviewer -> Worker`
   - 2-role fast loop: `Planner -> Worker` (Reviewer OFF)
@@ -99,6 +105,7 @@ chmod +x /absolute/path/to/opencode-orchestrator/bin/oc-orch.ts
   - `Space` (or click a role header): toggle `Reviewer` / `Worker` ON or OFF
   - `/` or `s` (or click a model name): fuzzy-search across all chat models configured in OpenCode
   - `1 / 2 / 3`: apply presets
+  - `g`: toggle Direct Edit Guard (active when `Worker` is ON)
   - `b`: toggle the composer status bar
   - `Enter`: save, sync agent models & lineup instructions, and apply to the active session
 - `/orch 1` / `/orch <preset-id>`: apply a preset directly without opening the dialog
@@ -112,6 +119,7 @@ oc-orch --pick                                         # Interactive startup pic
 oc-orch --preset 1 -- .                                # Launch with preset 1 in current dir
 oc-orch --plan opus#high --no-rev --work sonnet#medium # 2-role Planner + Worker
 oc-orch --plan opus#high --rev gpt5#high --no-work     # 2-brain Planner + Reviewer
+oc-orch --plan opus#high --work sonnet#medium --no-guard # Allow direct Planner edits
 oc-orch --status                                       # Print active lineup
 oc-orch --list-presets                                 # List presets from orchestrator.json
 ```

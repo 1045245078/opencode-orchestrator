@@ -34,10 +34,38 @@ export interface OrchState {
   readonly version: 1
   readonly mode: OrchMode
   readonly showBar: boolean
+  readonly writeGuard: boolean
   readonly activePreset: string | null
   readonly enabled: RoleEnabled
   readonly roles: RoleLineup
   readonly updatedAt: string
+}
+
+export type OrchPhase = "idle" | "planning" | "reviewing" | "working" | "replanning"
+
+export type ReviewVerdict = "PASS" | "FAIL" | "UNKNOWN"
+
+export interface OrchActiveJobSummary {
+  readonly id: string
+  readonly role: "reviewer" | "worker" | "other"
+  readonly agent: string
+  readonly description: string
+  readonly startedAt: number
+}
+
+export interface OrchSessionRuntimeSnapshot {
+  readonly epoch: string
+  readonly sessionID: string
+  readonly revision: number
+  readonly phase: OrchPhase
+  readonly activeJobs: readonly OrchActiveJobSummary[]
+  readonly workerFailStreak: number
+  readonly lastWorkerOutcome: "ok" | "fail" | null
+  readonly lastReviewVerdict: ReviewVerdict | null
+  readonly replanReasons: readonly string[]
+  readonly blockedCount: number
+  readonly lastBlockedReason: string | null
+  readonly updatedAt: number
 }
 
 export interface RoleAgentMapping {
@@ -127,6 +155,9 @@ export const DEFAULT_CURATED_MODELS_BY_ROLE: Readonly<Record<RoleKey, readonly s
   ],
 }
 
+/** Legacy alias preserved for hot-reloading already-running TUI processes. */
+export const CURATED_MODELS_BY_ROLE = DEFAULT_CURATED_MODELS_BY_ROLE
+
 export const FALLBACK_EFFORTS: readonly (string | undefined)[] = [
   undefined,
   "low",
@@ -142,6 +173,7 @@ export function defaultState(presets: readonly OrchPreset[] = DEFAULT_PRESETS): 
     version: 1,
     mode: "sync",
     showBar: true,
+    writeGuard: true,
     activePreset: preset.id,
     enabled: { ...preset.enabled },
     roles: {
@@ -266,20 +298,58 @@ export function findPreset(
   )
 }
 
-export function formatStatusSummary(state: OrchState, narrow: boolean): string {
+function formatRuntimeBadges(
+  state: OrchState,
+  narrow: boolean,
+  runtime: OrchSessionRuntimeSnapshot,
+): string[] {
+  const badges: string[] = []
+  if (runtime.phase === "replanning") {
+    badges.push(narrow ? "[⚠Replan]" : "[⚠ Re-plan]")
+  } else if (runtime.phase === "reviewing") {
+    const count = runtime.activeJobs.filter((j) => j.role === "reviewer").length || 1
+    badges.push(`[Rev⟳${count}]`)
+  } else if (runtime.phase === "working") {
+    const count = runtime.activeJobs.filter((j) => j.role === "worker").length || 1
+    badges.push(`[Work⟳${count}]`)
+  } else {
+    badges.push("[Plan]")
+  }
+  if (
+    runtime.phase !== "reviewing" &&
+    (runtime.lastReviewVerdict === "PASS" || runtime.lastReviewVerdict === "FAIL")
+  ) {
+    badges.push(`R:${runtime.lastReviewVerdict}`)
+  }
+  if (!narrow && state.enabled.worker && state.writeGuard) {
+    badges.push("[护]")
+  }
+  return badges
+}
+
+export function formatStatusSummary(
+  state: OrchState,
+  narrow: boolean,
+  runtime?: OrchSessionRuntimeSnapshot | null,
+): string {
   const parts: string[] = []
   if (narrow) {
     parts.push(`P:${tinyModelLabel(state.roles.planner)}`)
     if (state.enabled.reviewer) parts.push(`R:${tinyModelLabel(state.roles.reviewer)}`)
     if (state.enabled.worker) parts.push(`W:${tinyModelLabel(state.roles.worker)}`)
     if (!state.enabled.reviewer && !state.enabled.worker) parts.push("(solo)")
-    return parts.join(" ")
+    const base = parts.join(" ")
+    if (!runtime) return base
+    const badges = formatRuntimeBadges(state, true, runtime)
+    return `${base} ${badges.join(" ")}`
   }
   parts.push(`Plan:${shortModelLabel(state.roles.planner)}`)
   if (state.enabled.reviewer) parts.push(`Rev:${shortModelLabel(state.roles.reviewer)}`)
   if (state.enabled.worker) parts.push(`Work:${shortModelLabel(state.roles.worker)}`)
   if (!state.enabled.reviewer && !state.enabled.worker) parts.push("(solo)")
-  return `${parts.join(" · ")}  (/orch)`
+  if (!runtime) return `${parts.join(" · ")}  (/orch)`
+  const badges = formatRuntimeBadges(state, false, runtime)
+  return `${parts.join(" · ")} ${badges.join(" ")}  (/orch)`
 }
 
 export function buildOrchestratorInstructions(
@@ -308,7 +378,7 @@ export function buildOrchestratorInstructions(
     step += 1
   } else {
     lines.push(
-      `- Reviewer is OFF: do NOT auto-invoke \`${mapping.reviewerAgent}\` unless the user explicitly asks.`,
+      `- Reviewer is OFF and blocked by runtime guard; do NOT call \`${mapping.reviewerAgent}\` until re-enabled in /orch.`,
     )
   }
 
@@ -317,6 +387,15 @@ export function buildOrchestratorInstructions(
       `${step}. Delegate mechanical multi-file edits, builds, and test runs to subagent \`${mapping.workerAgent}\` with explicit file paths and verification commands.`,
     )
     step += 1
+    if (state.writeGuard) {
+      lines.push(
+        `- Direct Edit Guard is ON: Planner direct file edits are blocked; delegate code/file edits to subagent \`${mapping.workerAgent}\` (read-only exploration and verification commands remain allowed).`,
+      )
+    } else {
+      lines.push(
+        `- Direct Edit Guard is OFF: prefer delegating multi-file edits to \`${mapping.workerAgent}\`, though direct edits are permitted.`,
+      )
+    }
     lines.push(
       `${step}. Re-plan whenever verification fails twice, an interface behaves unexpectedly, or a design decision is unsettled.`,
     )

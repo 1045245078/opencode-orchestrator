@@ -2,6 +2,7 @@ import {
   DEFAULT_CURATED_MODELS_BY_ROLE,
   FALLBACK_EFFORTS,
   type ModelRef,
+  type OrchSessionRuntimeSnapshot,
   type RoleKey,
   formatModelKey,
 } from "./types.js"
@@ -173,4 +174,57 @@ export function cycleEffortForModel(
   return variant
     ? { providerID: current.providerID, id: current.id, variant }
     : { providerID: current.providerID, id: current.id }
+}
+
+export function unwrapRpcEventEnvelope<T>(payload: unknown): T | null {
+  if (!payload || typeof payload !== "object") return null
+  if ("data" in payload) {
+    const data = (payload as { data?: unknown }).data
+    return data && typeof data === "object" ? (data as T) : null
+  }
+  return payload as T
+}
+
+export const MAX_RETIRED_EPOCHS = 64
+
+function recordRetiredEpoch(retiredEpochs: Set<string>, epoch: string): void {
+  if (!epoch) return
+  if (retiredEpochs.has(epoch)) retiredEpochs.delete(epoch)
+  retiredEpochs.add(epoch)
+  while (retiredEpochs.size > MAX_RETIRED_EPOCHS) {
+    const oldest = retiredEpochs.values().next().value
+    if (oldest === undefined) break
+    retiredEpochs.delete(oldest)
+  }
+}
+
+export function acceptRuntimeSnapshot(
+  prev: OrchSessionRuntimeSnapshot | null | undefined,
+  next: OrchSessionRuntimeSnapshot | null | undefined,
+  expectedSessionID: string,
+  retiredEpochs?: Set<string>,
+): { readonly accepted: boolean; readonly changedEpoch: boolean } {
+  if (!next || next.sessionID !== expectedSessionID) {
+    return { accepted: false, changedEpoch: false }
+  }
+  if (retiredEpochs?.has(next.epoch)) {
+    return { accepted: false, changedEpoch: false }
+  }
+  if (!prev || prev.sessionID !== next.sessionID) {
+    return { accepted: true, changedEpoch: false }
+  }
+  if (prev.epoch !== next.epoch) {
+    if (retiredEpochs) recordRetiredEpoch(retiredEpochs, prev.epoch)
+    return { accepted: true, changedEpoch: true }
+  }
+  return { accepted: next.revision >= prev.revision, changedEpoch: false }
+}
+
+export function shouldAcceptRuntimeSnapshot(
+  prev: OrchSessionRuntimeSnapshot | null | undefined,
+  next: OrchSessionRuntimeSnapshot | null | undefined,
+  expectedSessionID: string,
+  retiredEpochs?: Set<string>,
+): boolean {
+  return acceptRuntimeSnapshot(prev, next, expectedSessionID, retiredEpochs).accepted
 }

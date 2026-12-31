@@ -1,7 +1,7 @@
 {
   "name": "opencode-orchestrator",
-  "version": "0.1.0",
-  "description": "Multi-role Planner / Reviewer / Worker Orchestrator plugin for OpenCode v2 with an interactive /orch TUI picker, per-role toggles, mobile-friendly portrait layout, and CLI launcher",
+  "version": "0.2.0",
+  "description": "Multi-role Planner / Reviewer / Worker Orchestrator plugin for OpenCode v2 with runtime guards, job state machine, loop guard, /orch TUI picker, and CLI launcher",
   "license": "MIT",
   "type": "module",
   "keywords": [

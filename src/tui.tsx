@@ -1,14 +1,16 @@
 /** @jsxImportSource @opentui/solid */
-import { For, Show, createEffect, createMemo, createSignal, onMount } from "solid-js"
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js"
 import { TextAttributes } from "@opentui/core"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { syncAgentMarkdownModels } from "./agent-files.js"
+import { resolveAgentMapping } from "./agent-transform.js"
 import { loadUserConfig } from "./config.js"
 import { OrchRpc } from "./rpc.js"
 import { readState, writeState } from "./store.js"
 import {
   type CatalogAgent,
   type CatalogModel,
+  acceptRuntimeSnapshot,
   coerceVariantForModel,
   cycleEffortForModel,
   cycleModelForRole,
@@ -16,10 +18,12 @@ import {
   getEffortsForModel,
   isChatCatalogModel,
   resolveActiveAgentId,
+  unwrapRpcEventEnvelope,
 } from "./tui-helpers.js"
 import {
   type ModelRef,
   type OrchMode,
+  type OrchSessionRuntimeSnapshot,
   type OrchState,
   type RoleEnabled,
   type RoleKey,
@@ -48,6 +52,7 @@ type FocusSlot =
   | { readonly kind: "toggle"; readonly role: ToggleableRoleKey }
   | { readonly kind: "model"; readonly role: RoleKey }
   | { readonly kind: "effort"; readonly role: RoleKey }
+  | { readonly kind: "guard" }
   | { readonly kind: "mode" }
   | { readonly kind: "bar" }
 
@@ -64,8 +69,27 @@ function buildSlots(enabled: RoleEnabled): readonly FocusSlot[] {
   if (enabled.worker) {
     slots.push({ kind: "model", role: "worker" }, { kind: "effort", role: "worker" })
   }
-  slots.push({ kind: "mode" }, { kind: "bar" })
+  slots.push({ kind: "guard" }, { kind: "mode" }, { kind: "bar" })
   return slots
+}
+
+const [serverPlannerAgent, setServerPlannerAgent] = createSignal<string | null>(null)
+
+function getPlannerAgentId(): string {
+  return serverPlannerAgent() ?? resolveAgentMapping(loadUserConfig().agentMapping).plannerAgent
+}
+
+function disposeHandle(handle: unknown): void {
+  if (typeof handle === "function") {
+    ;(handle as () => void)()
+  } else if (handle && typeof handle === "object") {
+    const obj = handle as Record<string, unknown>
+    if (typeof obj.dispose === "function") {
+      ;(obj.dispose as () => void)()
+    } else if (typeof obj.unsubscribe === "function") {
+      ;(obj.unsubscribe as () => void)()
+    }
+  }
 }
 
 function sameSlot(a: FocusSlot | undefined, b: FocusSlot): boolean {
@@ -80,6 +104,7 @@ interface OrchRpcClient {
     sessionID?: string
     mode: OrchMode
     showBar?: boolean
+    writeGuard?: boolean
     enabled: RoleEnabled
     roles: RoleLineup
   }): Promise<{
@@ -98,6 +123,16 @@ interface OrchRpcClient {
     warning: string | null
   }>
   setBarVisible(input: { showBar: boolean }): Promise<OrchState>
+  getRuntime?: (input: { sessionID: string }) => Promise<OrchSessionRuntimeSnapshot>
+  resetRuntime?: (input: { sessionID: string }) => Promise<OrchSessionRuntimeSnapshot>
+  getMapping?: (input: Record<string, never>) => Promise<{
+    plannerAgent: string
+    reviewerAgent: string
+    workerAgent: string
+  }>
+  events?: {
+    on?: (event: string, cb: (payload: unknown) => void) => unknown
+  }
 }
 
 const [sharedState, setSharedState] = createSignal<OrchState>(defaultState())
@@ -153,6 +188,27 @@ function getRpcClient(context: any): OrchRpcClient | null {
   return null
 }
 
+async function loadMapping(context: any): Promise<string> {
+  const rpc = getRpcClient(context)
+  if (typeof rpc?.getMapping === "function") {
+    try {
+      const mapping = await rpc.getMapping({})
+      if (mapping && typeof mapping.plannerAgent === "string" && mapping.plannerAgent.trim()) {
+        const planner = mapping.plannerAgent.trim()
+        setServerPlannerAgent(planner)
+        return planner
+      }
+      setServerPlannerAgent(null)
+    } catch {
+      // Clear stale cached mapping so fallback always reflects local config.
+      setServerPlannerAgent(null)
+    }
+  } else {
+    setServerPlannerAgent(null)
+  }
+  return resolveAgentMapping(loadUserConfig().agentMapping).plannerAgent
+}
+
 async function loadState(context: any): Promise<OrchState> {
   const rpc = getRpcClient(context)
   if (rpc) {
@@ -171,9 +227,16 @@ async function loadState(context: any): Promise<OrchState> {
 
 async function applyRoleState(
   context: any,
-  draft: { mode: OrchMode; showBar: boolean; enabled: RoleEnabled; roles: RoleLineup },
+  draft: {
+    mode: OrchMode
+    showBar: boolean
+    writeGuard: boolean
+    enabled: RoleEnabled
+    roles: RoleLineup
+  },
   sessionID?: string,
 ): Promise<{ state: OrchState; warning: string | null }> {
+  const plannerAgent = getPlannerAgentId()
   const rpc = getRpcClient(context)
   if (rpc) {
     try {
@@ -181,15 +244,13 @@ async function applyRoleState(
         ...(sessionID ? { sessionID } : {}),
         mode: draft.mode,
         showBar: draft.showBar,
+        writeGuard: draft.writeGuard,
         enabled: draft.enabled,
         roles: draft.roles,
       })
       setSharedState(res.state)
-      if (sessionID) {
-        setSessionDraftAgent(
-          sessionID,
-          draft.mode === "orchestrator" ? "orchestrator" : "build",
-        )
+      if (sessionID && res.switchedAgent) {
+        setSessionDraftAgent(sessionID, res.switchedAgent)
       }
       context.data.location.agent.invalidate()
       return { state: res.state, warning: res.warning }
@@ -198,6 +259,7 @@ async function applyRoleState(
         version: 1,
         mode: draft.mode,
         showBar: draft.showBar,
+        writeGuard: draft.writeGuard,
         activePreset: detectMatchingPreset(draft.roles, draft.mode, draft.enabled),
         enabled: draft.enabled,
         roles: draft.roles,
@@ -206,7 +268,7 @@ async function applyRoleState(
       syncAgentMarkdownModels(saved)
       setSharedState(saved)
       if (sessionID) {
-        const targetAgent = draft.mode === "orchestrator" ? "orchestrator" : "build"
+        const targetAgent = draft.mode === "orchestrator" ? plannerAgent : "build"
         setSessionDraftAgent(sessionID, targetAgent)
         if (context.client?.session?.switchAgent) {
           try {
@@ -233,6 +295,7 @@ async function applyRoleState(
     version: 1,
     mode: draft.mode,
     showBar: draft.showBar,
+    writeGuard: draft.writeGuard,
     activePreset: detectMatchingPreset(draft.roles, draft.mode, draft.enabled),
     enabled: draft.enabled,
     roles: draft.roles,
@@ -279,6 +342,7 @@ function OrchDialog(props: {
   const [enabled, setEnabled] = createSignal<RoleEnabled>({ ...props.initial.enabled })
   const [mode, setMode] = createSignal<OrchMode>(props.initial.mode)
   const [showBar, setShowBar] = createSignal<boolean>(props.initial.showBar)
+  const [writeGuard, setWriteGuard] = createSignal<boolean>(props.initial.writeGuard)
   const [slotIdx, setSlotIdx] = createSignal<number>(0)
   const [saving, setSaving] = createSignal<boolean>(false)
 
@@ -328,6 +392,8 @@ function OrchDialog(props: {
       )
     } else if (slot.kind === "effort") {
       updateRole(slot.role, cycleEffortForModel(catalog(), roles()[slot.role], delta))
+    } else if (slot.kind === "guard") {
+      if (enabled().worker) setWriteGuard((v) => !v)
     } else if (slot.kind === "mode") {
       setMode((m) => (m === "orchestrator" ? "sync" : "orchestrator"))
     } else {
@@ -342,6 +408,8 @@ function OrchDialog(props: {
       toggleRole(slot.role)
     } else if ((slot.kind === "model" || slot.kind === "effort") && slot.role !== "planner") {
       toggleRole(slot.role)
+    } else if (slot.kind === "guard") {
+      if (enabled().worker) setWriteGuard((v) => !v)
     } else if (slot.kind === "mode") {
       setMode((m) => (m === "orchestrator" ? "sync" : "orchestrator"))
     } else if (slot.kind === "bar") {
@@ -365,6 +433,7 @@ function OrchDialog(props: {
     version: 1,
     mode: mode(),
     showBar: showBar(),
+    writeGuard: writeGuard(),
     activePreset: matchedPreset(),
     enabled: enabled(),
     roles: roles(),
@@ -389,7 +458,13 @@ function OrchDialog(props: {
     try {
       const result = await applyRoleState(
         context,
-        { mode: mode(), showBar: showBar(), enabled: enabled(), roles: roles() },
+        {
+          mode: mode(),
+          showBar: showBar(),
+          writeGuard: writeGuard(),
+          enabled: enabled(),
+          roles: roles(),
+        },
         props.sessionID,
       )
       props.onClose()
@@ -432,6 +507,7 @@ function OrchDialog(props: {
       { id: "orch.preset.1", bind: "1", run: () => selectPresetByIndex(0) },
       { id: "orch.preset.2", bind: "2", run: () => selectPresetByIndex(1) },
       { id: "orch.preset.3", bind: "3", run: () => selectPresetByIndex(2) },
+      { id: "orch.guard", bind: "g", run: () => { if (enabled().worker) setWriteGuard((v) => !v) } },
       { id: "orch.bar", bind: "b", run: () => setShowBar((v) => !v) },
       { id: "orch.apply", bind: "enter", run: () => void commit() },
     ],
@@ -603,6 +679,47 @@ function OrchDialog(props: {
         <box
           flexDirection="row"
           onMouseUp={() => {
+            focusSlot({ kind: "guard" })
+            if (enabled().worker) setWriteGuard((v) => !v)
+          }}
+        >
+          <text
+            flexShrink={0}
+            fg={isFocused({ kind: "guard" }) ? theme().hue.accent[200] : theme().text.muted}
+          >
+            {isFocused({ kind: "guard" }) ? "▸ 编辑保护 " : "  编辑保护 "}
+          </text>
+          <Show
+            when={enabled().worker}
+            fallback={
+              <text flexShrink={0} fg={theme().text.muted}>
+                自动停用 (Worker已关)
+              </text>
+            }
+          >
+            <text
+              flexShrink={0}
+              fg={
+                writeGuard()
+                  ? theme().text.feedback.success.base
+                  : theme().text.muted
+              }
+              attributes={isFocused({ kind: "guard" }) ? TextAttributes.BOLD : undefined}
+            >
+              {isFocused({ kind: "guard" })
+                ? writeGuard()
+                  ? "‹ ● 开 ›"
+                  : "‹ ○ 关 ›"
+                : writeGuard()
+                  ? "[● 开]"
+                  : "[○ 关]"}
+            </text>
+          </Show>
+        </box>
+
+        <box
+          flexDirection="row"
+          onMouseUp={() => {
             focusSlot({ kind: "mode" })
             setMode((m) => (m === "orchestrator" ? "sync" : "orchestrator"))
           }}
@@ -678,7 +795,7 @@ function OrchDialog(props: {
 
       <box flexDirection="column">
         <text fg={theme().hue.accent[200]} onMouseUp={() => void commit()}>
-          {saving() ? "正在应用…" : "Enter 应用 · Space 开关角色 · / 搜全量 · Esc 取消"}
+          {saving() ? "正在应用…" : "Enter 应用 · Space/g 开关 · / 搜全量 · Esc 取消"}
         </text>
         <text fg={theme().text.muted}>↑↓/Tab 移动 · ←→ 切换开关/模型/effort</text>
       </box>
@@ -758,7 +875,7 @@ function openOrchFlow(context: any, overrideDraft?: OrchState) {
 }
 
 function isSessionInOrch(context: any, sessionID: string): boolean {
-  return getActiveAgentId(context, sessionID) === "orchestrator"
+  return getActiveAgentId(context, sessionID) === getPlannerAgentId()
 }
 
 function OrchStatusBar(props: { sessionID: string }) {
@@ -767,12 +884,104 @@ function OrchStatusBar(props: { sessionID: string }) {
   const state = () => sharedState()
   const narrow = () => getTerminalWidth(context) < 68
   const active = createMemo(() => isSessionInOrch(context, props.sessionID))
+  const [runtime, setRuntime] = createSignal<OrchSessionRuntimeSnapshot | null>(null)
 
   onMount(() => {
+    void loadMapping(context)
     void loadState(context)
   })
 
-  const lineText = createMemo(() => formatStatusSummary(state(), narrow()))
+  createEffect(() => {
+    const isActive = active()
+    const sid = props.sessionID
+    if (!isActive || !sid) return
+
+    setRuntime((prev) => (prev && prev.sessionID === sid ? prev : null))
+
+    const rpc = getRpcClient(context)
+    const retiredEpochs = new Set<string>()
+    let alive = true
+    let fetchGen = 0
+    let pollTimer: ReturnType<typeof setInterval> | null = null
+    let unsubHandle: unknown = null
+    let subscribed = false
+
+    const applyRuntime = (
+      next: OrchSessionRuntimeSnapshot | null | undefined,
+      fromPush: boolean,
+    ) => {
+      let accepted = false
+      setRuntime((prev) => {
+        const decision = acceptRuntimeSnapshot(prev, next, sid, retiredEpochs)
+        if (!decision.accepted) return prev
+        accepted = true
+        return next!
+      })
+      // Invalidate any in-flight getRuntime whenever a push is accepted (including initial prev === null).
+      if (fromPush && accepted) {
+        fetchGen += 1
+      }
+    }
+
+    const fetchRuntime = async () => {
+      if (!rpc?.getRuntime) return
+      const gen = ++fetchGen
+      try {
+        const snap = await rpc.getRuntime({ sessionID: sid })
+        if (!alive || gen !== fetchGen || !active() || props.sessionID !== sid) return
+        applyRuntime(snap, false)
+      } catch {
+        // Ignore transient RPC errors.
+      }
+    }
+
+    void fetchRuntime()
+
+    if (typeof rpc?.events?.on === "function") {
+      try {
+        unsubHandle = rpc.events.on("runtimeChanged", (envelope) => {
+          if (!alive || props.sessionID !== sid) return
+          const snap = unwrapRpcEventEnvelope<OrchSessionRuntimeSnapshot>(envelope)
+          applyRuntime(snap, true)
+        })
+        subscribed = true
+      } catch {
+        unsubHandle = null
+        subscribed = false
+      }
+    }
+
+    // Even when events.on succeeds, keep a low-frequency 30s reconciliation timer in case the stream drops silently.
+    if (typeof rpc?.getRuntime === "function") {
+      const intervalMs = subscribed ? 30_000 : 3_000
+      pollTimer = setInterval(() => {
+        if (alive) void fetchRuntime()
+      }, intervalMs)
+    }
+
+    onCleanup(() => {
+      alive = false
+      if (pollTimer !== null) clearInterval(pollTimer)
+      disposeHandle(unsubHandle)
+    })
+  })
+
+  const currentRuntime = createMemo(() => {
+    const r = runtime()
+    return r && r.sessionID === props.sessionID ? r : null
+  })
+
+  const dotColor = createMemo(() => {
+    const phase = currentRuntime()?.phase
+    if (phase === "replanning") {
+      return theme().text.feedback.error?.base ?? theme().text.feedback.warning.base
+    }
+    if (phase === "reviewing") return theme().hue.accent[200]
+    if (phase === "working") return theme().text.feedback.warning.base
+    return theme().text.feedback.success.base
+  })
+
+  const lineText = createMemo(() => formatStatusSummary(state(), narrow(), currentRuntime()))
 
   return (
     <Show when={state().showBar && active()}>
@@ -782,7 +991,7 @@ function OrchStatusBar(props: { sessionID: string }) {
         paddingRight={1}
         onMouseUp={() => openOrchFlow(context)}
       >
-        <text flexShrink={0} fg={theme().text.feedback.success.base}>
+        <text flexShrink={0} fg={dotColor()}>
           {"● Orch "}
         </text>
         <text flexShrink={0} fg={theme().text.muted}>{lineText()}</text>
@@ -794,6 +1003,7 @@ function OrchStatusBar(props: { sessionID: string }) {
 export default Plugin.define({
   id: "local.opencode-orchestrator",
   setup(context) {
+    const mappingReady = loadMapping(context)
     void loadState(context)
 
     // Keep client-local draft agent in sync with server session events.
@@ -840,14 +1050,20 @@ export default Plugin.define({
       const session = context.data?.session?.get?.(route.sessionID)
       if (!session) return
       pendingAutoEnter = false
-      if (session.agent === "orchestrator") return
-      void loadState(context).then((st) =>
-        applyRoleState(
+      void Promise.all([mappingReady, loadState(context)]).then(([plannerAgent, st]) => {
+        if (session.agent === plannerAgent) return
+        return applyRoleState(
           context,
-          { mode: "orchestrator", showBar: st.showBar, enabled: st.enabled, roles: st.roles },
+          {
+            mode: "orchestrator",
+            showBar: st.showBar,
+            writeGuard: st.writeGuard,
+            enabled: st.enabled,
+            roles: st.roles,
+          },
           route.sessionID,
-        ),
-      )
+        )
+      })
     })
 
     context.ui.slot({
